@@ -41,7 +41,7 @@ works). They don't need GitHub access, only Python 3.7+.
 python3 collect_logs.py --platform kubernetes -n retool --since 6h
 
 # Docker / Docker Compose
-python3 collect_logs.py --platform docker --compose-project retool
+python3 collect_logs.py --platform docker --compose-project <your-project-name>
 ```
 
 Or run `python3 collect_logs.py` with no flags and it detects your setup and asks before collecting anything.

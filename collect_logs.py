@@ -23,7 +23,7 @@ import argparse, collections, datetime, json, os, re, shutil, subprocess, sys, t
 if sys.version_info < (3, 7):
     sys.exit("This collector needs Python 3.7+. Found %s." % sys.version.split()[0])
 
-SCRIPT_VERSION = "0.3.2"
+SCRIPT_VERSION = "0.3.3"
 SCHEMA_VERSION = 3                      # of retool-instance.json; see "Versions" in the README
 BACKEND_IMAGE = "tryretool/backend"     # default image-name match; override with --image-pattern
 RETOOL_IMAGE_RE = re.compile(re.escape(BACKEND_IMAGE))
@@ -1487,7 +1487,21 @@ def build_platform(args):
             sys.exit("No Retool containers found. Pass --compose-project NAME.")
         proj = ask_choice("Which Docker Compose project is Retool?",
                           [(p or "(containers not started by compose)", p) for p in found])
-    return Docker(proj or None)
+    d = Docker(proj or None)
+    if not d._containers():
+        projects = sorted({(c["Config"].get("Labels") or {}).get("com.docker.compose.project", "")
+                           for c in Docker._inspect_all()} - {""})
+        retool = Docker.find_projects()
+        msg = ["No containers matched Compose project %r, so there is nothing to collect." % (proj or "")]
+        if retool:
+            msg.append("Compose projects with a Retool backend: %s" % ", ".join(repr(p) or "(none)" for p in retool))
+        if projects:
+            msg.append("All Compose projects on this host: %s" % ", ".join(projects))
+        else:
+            msg.append("No Compose projects were found on this host. Is Docker running the Retool containers (`docker ps`)?")
+        msg.append("Re-run with --compose-project NAME, or leave it out to be asked.")
+        sys.exit("\n".join(msg))
+    return d
 
 
 def main():
