@@ -23,7 +23,7 @@ import argparse, collections, datetime, json, os, re, shutil, subprocess, sys, t
 if sys.version_info < (3, 7):
     sys.exit("This collector needs Python 3.7+. Found %s." % sys.version.split()[0])
 
-SCRIPT_VERSION = "0.3.4"
+SCRIPT_VERSION = "0.3.5"
 SCHEMA_VERSION = 3                      # of retool-instance.json; see "Versions" in the README
 BACKEND_IMAGE = "tryretool/backend"     # default image-name match; override with --image-pattern
 RETOOL_IMAGE_RE = re.compile(re.escape(BACKEND_IMAGE))
@@ -948,6 +948,20 @@ class Kubernetes:
 
 
 # ---------------------------------------------------------------- Docker / Compose
+def merge_ports(ports):
+    """['0.0.0.0:3000->3000/tcp', ...]. A port bound on both IPv4 and IPv6 is listed once."""
+    seen = {}
+    for k, bs in ports.items():
+        for b in bs or []:
+            seen.setdefault((b.get("HostPort"), k), set()).add(b.get("HostIp") or "0.0.0.0")
+    out = []
+    for (hp, k), ips in seen.items():
+        specific = sorted(i for i in ips if i not in ("0.0.0.0", "::"))
+        host = specific[0] if specific else ("0.0.0.0" if "0.0.0.0" in ips else "[::]")
+        out.append("%s:%s->%s" % (host, hp, k))
+    return sorted(out)
+
+
 class Docker:
     def __init__(self, project):
         self.project = project
@@ -1064,9 +1078,7 @@ class Docker:
                 "mem_used_mi": used[1] if used else None, "oom_killed": bool(state.get("OOMKilled")),
                 "started_at": short_ts(state.get("StartedAt")),
                 "restart_policy": (hc.get("RestartPolicy") or {}).get("Name") or "no",
-                "ports": sorted("%s:%s->%s" % (b.get("HostIp") or "0.0.0.0", b.get("HostPort"), k)
-                                for k, bs in ((c.get("NetworkSettings") or {}).get("Ports") or {}).items()
-                                for b in (bs or [])),
+                "ports": merge_ports((c.get("NetworkSettings") or {}).get("Ports") or {}),
                 "networks": sorted(((c.get("NetworkSettings") or {}).get("Networks") or {}).keys()),
             })
             targets.append({"id": safe_name(name), "label": name, "pod": None, "container": name,
@@ -1237,6 +1249,16 @@ def build_findings(inst):
             if used is not None and lim and used / lim >= warn_at:
                 add(0 if kind == "memory" and used / lim >= 0.95 else 1, "usage",
                     "%s is using %d%% of its %s limit (%s of %s)." % (label, round(100.0 * used / lim), kind, fmt(used), fmt(lim)), [label])
+    host_mi = (inst.get("cluster") or {}).get("memory_mi")
+    if inst["platform"] != "kubernetes" and host_mi:
+        total = sum(c["mem_used_mi"] for c in inst["containers"] if c["mem_used_mi"] is not None)
+        if total / host_mi >= 0.75:
+            add(0 if total / host_mi >= 0.90 else 1, "host_usage",
+                "Containers are using %d%% of the host's memory (%s of %s)." % (round(100.0 * total / host_mi), fmt_mem(total), fmt_mem(host_mi)))
+        for c in inst["containers"]:
+            if not c["mem_limit_mi"] and c["mem_used_mi"] and c["mem_used_mi"] / host_mi >= 0.5:
+                add(1, "usage", "%s has no memory limit and is using %d%% of the host's memory (%s of %s)."
+                    % (c["container"], round(100.0 * c["mem_used_mi"] / host_mi), fmt_mem(c["mem_used_mi"]), fmt_mem(host_mi)), [c["container"]])
     for w in inst["workloads"]:
         if w["kind"] != "container" and w["replicas"] is not None and (w["ready"] or 0) < w["replicas"]:
             add(0, "replicas", "%s has %d of %d replicas ready." % (w["name"], w["ready"] or 0, w["replicas"]), [w["name"]])
@@ -1249,9 +1271,10 @@ def build_findings(inst):
                     % (n["node"], round(100.0 * req / alloc), kind, fmt(req), fmt(alloc),
                        " counting this namespace only" if n.get("requests_scope") == "namespace" else ""), [n["node"]])
     for nu in cl.get("node_usage") or []:
-        for kind, pct in (("CPU", nu.get("cpu_pct")), ("memory", nu.get("mem_pct"))):
-            if pct and pct.rstrip("%").isdigit() and int(pct.rstrip("%")) >= 90:
-                add(1, "node_usage", "%s is using %s of its %s." % (nu["node"], pct, kind), [nu["node"]])
+        for kind, pct, warn_at in (("CPU", nu.get("cpu_pct"), 90), ("memory", nu.get("mem_pct"), 75)):
+            if pct and pct.rstrip("%").isdigit() and int(pct.rstrip("%")) >= warn_at:
+                add(0 if kind == "memory" and int(pct.rstrip("%")) >= 90 else 1, "node_usage",
+                    "%s is using %s of its %s." % (nu["node"], pct, kind), [nu["node"]])
     warn, objs = collections.Counter(), collections.defaultdict(set)
     for e in inst["events"]:
         if e["type"] == "Warning" and not is_node_event(e):
@@ -1443,6 +1466,11 @@ def render_specs(inst):
     else:
         L.append("Docker %s, compose %s, %s, %s, %s CPUs, %s memory" % (
             cl.get("docker_server_version"), cl.get("compose_version") or "n/a", cl.get("os"), cl.get("arch"), cl.get("cpus"), fmt_mem(cl.get("memory_mi"))))
+        used = sum(c["mem_used_mi"] for c in inst["containers"] if c["mem_used_mi"] is not None)
+        if cl.get("memory_mi") and used:
+            L.append("Containers use %s of the host's memory (%d%%); %d of %d have a memory limit." % (
+                fmt_mem(used), round(100.0 * used / cl["memory_mi"]), sum(1 for c in inst["containers"] if c["mem_limit_mi"]),
+                len(inst["containers"])))
 
     hist = (inst.get("helm") or {}).get("history")
     if hist:
