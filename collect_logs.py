@@ -23,7 +23,7 @@ import argparse, collections, datetime, json, os, re, shutil, subprocess, sys, t
 if sys.version_info < (3, 7):
     sys.exit("This collector needs Python 3.7+. Found %s." % sys.version.split()[0])
 
-SCRIPT_VERSION = "0.3.3"
+SCRIPT_VERSION = "0.3.4"
 SCHEMA_VERSION = 3                      # of retool-instance.json; see "Versions" in the README
 BACKEND_IMAGE = "tryretool/backend"     # default image-name match; override with --image-pattern
 RETOOL_IMAGE_RE = re.compile(re.escape(BACKEND_IMAGE))
@@ -1003,6 +1003,25 @@ class Docker:
                 out = [c for c in out if (c["Config"].get("Labels") or {}).get(meta)]
         return out
 
+    @staticmethod
+    def _retool_postgres(raw, workloads):
+        """The Postgres container Retool's own backend uses. A stack can hold several (for example a second one
+        for Retool Database), so go by the backend's POSTGRES_HOST instead of taking the first Postgres image."""
+        pgs = [w for w in workloads if re.search(r"postgres", w["image"]) and "temporal" not in w["image"]]
+        host = None
+        for c in raw:
+            env = dict(e.partition("=")[::2] for e in (c["Config"].get("Env") or []))
+            names = list(env)
+            if is_retool_backend(c["Config"]["Image"], names) and env.get("POSTGRES_HOST"):
+                host = env["POSTGRES_HOST"]
+                break
+        if host:
+            for w in pgs:
+                if host in (w["name"], w["container"]):
+                    return w["container"]
+        pgs = [w for w in pgs if "retooldb" not in w["name"].lower() and "retooldb" not in w["container"].lower()] or pgs
+        return pgs[0]["container"] if pgs else None
+
     def collect(self, skip_db, postgres_target):
         raw = self._containers()
         stats = {}
@@ -1044,6 +1063,11 @@ class Docker:
                 "cpu_used_m": used[0] if used else None, "cpu_used_pct": used[2] if used else None,
                 "mem_used_mi": used[1] if used else None, "oom_killed": bool(state.get("OOMKilled")),
                 "started_at": short_ts(state.get("StartedAt")),
+                "restart_policy": (hc.get("RestartPolicy") or {}).get("Name") or "no",
+                "ports": sorted("%s:%s->%s" % (b.get("HostIp") or "0.0.0.0", b.get("HostPort"), k)
+                                for k, bs in ((c.get("NetworkSettings") or {}).get("Ports") or {}).items()
+                                for b in (bs or [])),
+                "networks": sorted(((c.get("NetworkSettings") or {}).get("Networks") or {}).keys()),
             })
             targets.append({"id": safe_name(name), "label": name, "pod": None, "container": name,
                             "restarts": c.get("RestartCount", 0)})
@@ -1060,8 +1084,7 @@ class Docker:
         }
         self._names = {c["Name"].lstrip("/") for c in raw}
         if not skip_db:
-            pg = postgres_target or next((w["container"] for w in workloads
-                                          if re.search(r"postgres", w["image"]) and "temporal" not in w["image"]), None)
+            pg = postgres_target or self._retool_postgres(raw, workloads)
             data["database"] = (run_db_queries(["docker", "exec", pg, "sh", "-c"]) if pg else
                                 {"skipped": "no postgres container found (external DB?). use --postgres-target or --skip-db"})
         return data, targets
@@ -1203,7 +1226,10 @@ def build_findings(inst):
         if c["state"] == "waiting" and c["state_reason"]:
             add(0, "waiting", "%s is waiting: %s." % (label, c["state_reason"]), [label])
         elif c["state"] in ("exited", "dead", "restarting", "paused", "terminated") and c["phase"] != "Succeeded":
-            add(0, "not_running", "%s is %s%s." % (label, c["state"], " (exit code %s)" % c["exit_code"] if c["exit_code"] is not None else ""), [label])
+            if c["state"] == "exited" and c["exit_code"] == 0:
+                add(2, "not_running", "%s exited normally (exit code 0), which is expected for a one-time setup container." % label, [label])
+            else:
+                add(0, "not_running", "%s is %s%s." % (label, c["state"], " (exit code %s)" % c["exit_code"] if c["exit_code"] is not None else ""), [label])
         if c.get("health") == "unhealthy":
             add(0, "unhealthy", "%s is failing its health check." % label, [label])
         for kind, used, lim, fmt, warn_at in (("memory", c["mem_used_mi"], c["mem_limit_mi"], fmt_mem, 0.80),
@@ -1322,6 +1348,13 @@ def render_specs(inst):
                  % ", ".join(inst.get("usage_tried") or []))
     else:
         L.append("(No live CPU or memory: `docker stats` returned nothing.)")
+
+    if any("restart_policy" in c for c in inst["containers"]):
+        head("DOCKER DETAILS")
+        L += table(["Container", "Up since", "Restart policy", "Health", "Published ports", "Networks"],
+                   [[c["container"], c.get("started_at") or "-", c.get("restart_policy") or "-", c.get("health") or "no healthcheck",
+                     ", ".join(c.get("ports") or []) or "-", ", ".join(c.get("networks") or []) or "-"]
+                    for c in inst["containers"]])
 
     head("EVENTS")
     warn_ev = [e for e in inst["events"] if e["type"] == "Warning"]
