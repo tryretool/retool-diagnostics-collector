@@ -8,22 +8,31 @@ sent anywhere. You review the files, then share them.
 
 **1. Download the script**
 
+This repository is internal to Retool, so a plain `curl` of the file returns a 404. Download it with your
+GitHub login. Pick one:
+
+With the GitHub CLI (`gh auth login` once, if you haven't):
+
 ```bash
+gh api repos/tryretool/retool-diagnostics-collector/contents/collect_logs.py \
+  -H "Accept: application/vnd.github.raw" > collect_logs.py && python3 collect_logs.py --version
+```
+
+With `curl` and a personal access token (`repo` scope, authorized for the tryretool org's SSO):
+
+```bash
+export GITHUB_TOKEN=<your token>
 curl -fsSL -o collect_logs.py \
-  https://raw.githubusercontent.com/tryretool/retool-diagnostics-collector/main/collect_logs.py
+  -H "Authorization: Bearer $GITHUB_TOKEN" \
+  -H "Accept: application/vnd.github.raw" \
+  https://api.github.com/repos/tryretool/retool-diagnostics-collector/contents/collect_logs.py \
+  && python3 collect_logs.py --version
 ```
 
-Or in one step, download and check the version:
+Or clone the repo: `git clone https://github.com/tryretool/retool-diagnostics-collector.git`
 
-```bash
-curl -fsSL -o collect_logs.py https://raw.githubusercontent.com/tryretool/retool-diagnostics-collector/main/collect_logs.py && python3 collect_logs.py --version
-```
-
-No `curl`? Use `wget`:
-
-```bash
-wget -O collect_logs.py https://raw.githubusercontent.com/tryretool/retool-diagnostics-collector/main/collect_logs.py
-```
+Sharing it with a customer: send them the downloaded `collect_logs.py` file directly (a ticket attachment
+works). They don't need GitHub access, only Python 3.7+.
 
 **2. Run it**
 
