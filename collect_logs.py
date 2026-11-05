@@ -23,7 +23,7 @@ import argparse, collections, datetime, json, os, re, shutil, subprocess, sys, t
 if sys.version_info < (3, 7):
     sys.exit("This collector needs Python 3.7+. Found %s." % sys.version.split()[0])
 
-SCRIPT_VERSION = "0.3.5"
+SCRIPT_VERSION = "0.3.6"
 SCHEMA_VERSION = 3                      # of retool-instance.json; see "Versions" in the README
 BACKEND_IMAGE = "tryretool/backend"     # default image-name match; override with --image-pattern
 RETOOL_IMAGE_RE = re.compile(re.escape(BACKEND_IMAGE))
@@ -192,7 +192,7 @@ def mem_to_mi(v):
 
 
 def fmt_cpu(m):
-    return "-" if m is None else ("%dm" % round(m) if m < 1000 else "%.1f" % (m / 1000.0))
+    return "-" if m is None else ("%dm" % round(m) if m < 1000 else "%g cores" % round(m / 1000.0, 1))
 
 
 def fmt_mem(mi):
@@ -445,6 +445,11 @@ def classify(body):
     return None, None
 
 
+# What Postgres and similar services print while they are stopped on purpose (a rollout, a node restart).
+_SHUTDOWN_RE = re.compile(r"terminating connection due to administrator command|the database system is shutting down|"
+                          r"received (?:fast|smart|immediate) shutdown request|database system is shut down", re.I)
+
+
 def analyze_log(text, min_level=0):
     """(analysis, kept_text, dropped_lines). Lines below min_level are left out of kept_text; lines with no
     recognisable level are always kept. Counts cover the whole log, before anything is dropped."""
@@ -465,7 +470,7 @@ def analyze_log(text, min_level=0):
             # No level field. Fall back to keywords for plain-text lines only; a JSON line without a level is unknown.
             plain = not body.lstrip().startswith("{")
             is_error = (plain and bool(_ERROR_RE.search(body)) and not _DEBUG_RE.search(body)
-                        and not body.lstrip().startswith("Executing ("))
+                        and not body.lstrip().startswith("Executing (") and not _SHUTDOWN_RE.search(body))
             levels["unknown"] += 1
         else:
             is_error = level >= 4
@@ -1157,6 +1162,8 @@ def restart_groups(containers, min_size=3):
             clusters[-1].append((t, c))
         else:
             clusters.append([(t, c)])
+    if len([c for c in containers if not c["init"]]) <= 5:
+        min_size = min(min_size, 2)               # a small install has few containers to stop together
     return [cl for cl in clusters if len(cl) >= min_size]
 
 
@@ -1204,8 +1211,16 @@ def build_findings(inst):
 
     cs = [c for c in inst["containers"] if not c["init"]]
     signals = node_signals(inst)
+    stops = [t for t in (_when((c.get("last_termination") or {}).get("finished_at")) for c in cs if c["restarts"] > 0) if t]
     for t, node, what, source in signals:
-        add(0, "node_signal", "%s, %s: %s [%s]." % (node, iso(t), what, source), [node])
+        aligned = any(abs((t - s).total_seconds()) <= NODE_EVENT_WINDOW_SECONDS for s in stops)
+        if aligned:
+            sev, tail = 0, ""
+        elif what.startswith("Ready condition last changed to True"):
+            sev, tail = 2, " No container restarted near this time, so this is most likely when the node first joined."
+        else:
+            sev, tail = 1, " No container restarted near this time."
+        add(sev, "node_signal", "%s, %s: %s [%s].%s" % (node, iso(t), what, source, tail), [node])
     grouped = set()
     for cl in restart_groups(cs):
         members = [c for _, c in cl]
@@ -1276,13 +1291,18 @@ def build_findings(inst):
                 add(0 if kind == "memory" and int(pct.rstrip("%")) >= 90 else 1, "node_usage",
                     "%s is using %s of its %s." % (nu["node"], pct, kind), [nu["node"]])
     warn, objs = collections.Counter(), collections.defaultdict(set)
+    not_ready = {c["pod"] for c in cs if c["pod"] and (not c["ready"] or c["state"] != "running")}
     for e in inst["events"]:
-        if e["type"] == "Warning" and not is_node_event(e):
+        if e["type"] == "Warning" and not is_node_event(e) and "skip schedule deleting pod" not in (e.get("message") or ""):
             warn[e["reason"]] += e["count"]
             objs[e["reason"]].add(e["object"])
     if warn:
         top = ", ".join("%s x%d on %s" % (r, n, next(iter(objs[r])) if len(objs[r]) == 1 else "%d objects" % len(objs[r])) for r, n in warn.most_common(5))
-        add(1, "warning_events", "Warning events: %s. See events.log." % top)
+        live = sorted({o.split("/", 1)[1] for os_ in objs.values() for o in os_ if o.startswith("pod/") and o.split("/", 1)[1] in not_ready})
+        if live:
+            add(1, "warning_events", "Warning events: %s, and %s not ready now. See events.log." % (top, ", ".join(live)), live)
+        else:
+            add(2, "warning_events", "Earlier warning events: %s. Every pod is running and ready now, so these look like startup and rollout noise. See events.log." % top)
     totals, where = collections.Counter(), {}
     for lf in inst["logs"]:
         for label, n in lf["analysis"]["patterns"].items():
