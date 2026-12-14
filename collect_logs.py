@@ -18,17 +18,20 @@ Interactive by default (detects your setup and asks when unsure). For scripts/CI
   collect_logs.py --platform kubernetes -n retool --yes
   collect_logs.py --platform docker --compose-project retool --since 6h --yes
 """
-import argparse, collections, datetime, json, os, re, shutil, subprocess, sys, time, zipfile
+import argparse, collections, concurrent.futures, datetime, json, os, re, shutil, subprocess, sys, threading, time, zipfile
 
 if sys.version_info < (3, 7):
     sys.exit("This collector needs Python 3.7+. Found %s." % sys.version.split()[0])
 
-SCRIPT_VERSION = "0.3.6"
-SCHEMA_VERSION = 3                      # of retool-instance.json; see "Versions" in the README
+SCRIPT_VERSION = "0.4.0"
+SCHEMA_VERSION = 3                      # of retool-instance.json
 BACKEND_IMAGE = "tryretool/backend"     # default image-name match; override with --image-pattern
 RETOOL_IMAGE_RE = re.compile(re.escape(BACKEND_IMAGE))
 VERSION_FILES = ["/retool_backend/package.json"]
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+")
+LOG_WORKERS = 8             # containers whose logs are read at the same time
+FALLBACK_TAIL = 300         # lines kept from a container that logged nothing in the --since window
+ZIP_WARN_MB = 25            # many ticket systems refuse attachments above this
 
 SAFE_ENV_VALUES = {
     "DEPLOYMENT_TEMPLATE_TYPE", "DEPLOYMENT_TEMPLATE_VERSION", "NODE_ENV", "SERVICE_TYPE",
@@ -38,8 +41,9 @@ SAFE_ENV_VALUES = {
     "WORKFLOW_TEMPORAL_CLUSTER_NAMESPACE", "WORKFLOW_TEMPORAL_CLUSTER_FRONTEND_PORT",
     "TZ", "NODE_OPTIONS", "DISABLE_IFRAME_SANDBOX", "COOKIE_MAX_AGE", "MAX_BODY_SIZE",
 }
-SECRET_KEY_RE = re.compile(r"(secret|password|passwd|token|key|license|jwt|credential|private|cert)", re.I)
+SECRET_KEY_RE = re.compile(r"(secret|pass|token|key|license|jwt|credential|private|cert|auth|dsn|conn|webhook|signature)", re.I)
 HOSTLIKE_RE = re.compile(r"(domain|host|url|endpoint|email|user$|bucket|accountid)", re.I)
+ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")       # a key that looks like an environment variable name
 
 warnings = []
 INTERACTIVE = sys.stdin.isatty() and sys.stdout.isatty()
@@ -99,17 +103,26 @@ def run_logs(cmd, timeout=300, merge_stderr=False):
 
 
 def redact(obj, key=""):
+    """Redacts Helm values. Environment variables follow the same rule as everywhere else: a value is kept only when
+    its name is on SAFE_ENV_VALUES. That covers both {"name": X, "value": Y} lists (the chart's environmentVariables)
+    and maps keyed by variable name. Any string that survives still goes through the log scrubber."""
     if isinstance(obj, dict):
+        if isinstance(obj.get("name"), str) and "value" in obj:      # {"name": "SOME_TOKEN", "value": "..."}
+            env_name = obj["name"]
+            return {k: (v if k != "value" or env_name in SAFE_ENV_VALUES or not isinstance(v, str) or not v
+                        else "<redacted>") if k in ("name", "value") else redact(v, k) for k, v in obj.items()}
         return {k: redact(v, k) for k, v in obj.items()}
     if isinstance(obj, list):
         return [redact(v, key) for v in obj]
     if obj in (None, True, False) or isinstance(obj, (int, float)):
         return obj
+    if ENV_NAME_RE.match(key or ""):
+        return obj if key in SAFE_ENV_VALUES or not obj else "<redacted>"
     if SECRET_KEY_RE.search(key):
         return "<redacted>"
     if HOSTLIKE_RE.search(key):
         return "<redacted:host>" if obj else ""
-    return obj
+    return scrub_line(str(obj))[0]
 
 
 def env_summary(pairs):
@@ -213,7 +226,7 @@ def safe_name(s):
     return re.sub(r"[^A-Za-z0-9._-]+", "_", s)
 
 
-# ---------------------------------------------------------------- Retool detection (same rules as collect.py)
+# ---------------------------------------------------------------- Retool detection
 def is_retool_backend(image, env_names):
     if RETOOL_IMAGE_RE.search(image or ""):
         return True
@@ -262,7 +275,17 @@ _COOKIE_START = r"(?:(?<!\w)|(?<=\\n)|(?<=\\r)|(?<=\\t))"      # not inside a wo
 _COOKIE_HEADER_RE = re.compile(r"(?i)" + _COOKIE_START + r"((?:set-)?cookie)(\s*:\s*)([^\"\\\r\n]+)")
 _COOKIE_PAIR_RE = re.compile(r"(?i)" + _COOKIE_START + r"((?:set-)?cookie)(=)([^\s\"\\]+)")
 _AWSKEY_RE = re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")
-_KV_KEY_RE = re.compile(r"(?i)((?:\\*[\"'])?[\w.-]*" + _SECRET_WORDS + r"[\w.-]*(?:\\*[\"'])?\s*[:=]\s*)")
+# Tokens that are recognisable on their own, with no key in front: GitHub, GitLab, Slack, OpenAI/Anthropic-style, Google API, Stripe.
+_PREFIXED_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|"
+                                r"xox[abposr]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{35}|"
+                                r"[rs]k_(?:live|test)_[A-Za-z0-9]{16,})")
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
+_PEM_BODY_RE = re.compile(r"^\s*[A-Za-z0-9+/=]+\s*$")
+_PEM_INLINE_RE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)")
+# The lookbehind starts a key only at the start of a word; without it the search retries from every character.
+_KV_KEY_RE = re.compile(r"(?i)(?<![\w.-])((?:\\*[\"'])?[\w.-]*" + _SECRET_WORDS + r"[\w.-]*(?:\\*[\"'])?\s*[:=]\s*)")
+_SECRET_HINT_RE = re.compile(r"(?i)" + _SECRET_WORDS)     # cheap check: _KV_KEY_RE can not match without one of these
 _KV_BARE_RE = re.compile(r"[^\s,;&}\"']+")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
@@ -343,8 +366,11 @@ def scrub_line(line, pii=False):
     line = _BEARER_RE.sub(count(lambda m: m.group(1) + m.group(2) + "<redacted>"), line)
     line = _URLCRED_RE.sub(count(lambda m: m.group(1) + "<redacted>@"), line)
     line = _AWSKEY_RE.sub(count(lambda m: "<redacted:aws-key>"), line)
+    line = _PREFIXED_TOKEN_RE.sub(count(lambda m: "<redacted:token>"), line)
+    line = _PEM_INLINE_RE.sub(count(lambda m: "<redacted:private-key>"), line)
 
-    line = _redact_values(line, _KV_KEY_RE, tally)
+    if _SECRET_HINT_RE.search(line):
+        line = _redact_values(line, _KV_KEY_RE, tally)
     n += tally[0]
     if pii:
         line = _EMAIL_RE.sub(count(lambda m: "<redacted:email>"), line)
@@ -358,7 +384,22 @@ _RETOOL_MARKER_RE = re.compile(r"\[REDACTED\]")   # Retool's own log redaction; 
 def scrub_text(text, pii=False):
     """(text, redactions made here, markers Retool had already written). Both end up as <redacted...>."""
     out, total, theirs = [], 0, 0
+    in_pem = False
     for line in text.splitlines():
+        # A private key printed over several lines: drop its body lines through END. Stops at the first line that is
+        # not key body, so a key cut off without END does not swallow the rest of the log.
+        if in_pem:
+            if _PEM_END_RE.search(line):
+                in_pem = False
+                continue
+            if _PEM_BODY_RE.match(_TS_PREFIX_RE.sub("", line)):
+                continue
+            in_pem = False
+        if _PEM_BEGIN_RE.search(line) and not _PEM_END_RE.search(line):
+            out.append(_PEM_INLINE_RE.sub("<redacted:private-key>", line))
+            total += 1
+            in_pem = True
+            continue
         line, k = _RETOOL_MARKER_RE.subn("<redacted:retool>", line)   # first, so the rules below leave it alone
         theirs += k
         s, n = scrub_line(line, pii)
@@ -520,7 +561,7 @@ class Names:
         return text
 
 
-# ---------------------------------------------------------------- DB stats (same queries as collect.py)
+# ---------------------------------------------------------------- DB stats
 DB_QUERIES = {
     "postgres_version": ("select version()", []),
     "migrations": ("select count(*)||' / latest '||max(name) from \"SequelizeMeta\"", ["SequelizeMeta"]),
@@ -629,8 +670,15 @@ class Kubernetes:
         return out.strip() if out else None
 
     @staticmethod
+    def current_namespace():
+        out = run(["kubectl", "config", "view", "--minify", "-o", "jsonpath={..namespace}"], quiet=True)
+        return (out or "").strip() or "default"
+
+    @staticmethod
     def find_namespaces():
         data = run_json(["kubectl", "get", "deploy", "-A", "-o", "json"], quiet=True)
+        if data is None:     # no permission to list every namespace: look in the context's own namespace instead
+            data = run_json(["kubectl", "get", "deploy", "-n", Kubernetes.current_namespace(), "-o", "json"], quiet=True)
         found = set()
         for it in (data or {}).get("items", []):
             for c in it["spec"]["template"]["spec"].get("containers", []):
@@ -874,7 +922,7 @@ class Kubernetes:
             obj = e.get("involvedObject") or {}
             out.append({"time": short_ts(ts), "type": e.get("type"), "reason": e.get("reason"),
                         "object": self.names.scrub("%s/%s" % ((obj.get("kind") or "?").lower(), obj.get("name"))),
-                        "message": self.names.scrub((e.get("message") or "").strip()), "count": e.get("count") or 1})
+                        "message": self.names.scrub(scrub_line((e.get("message") or "").strip())[0]), "count": e.get("count") or 1})
         out.sort(key=lambda e: e["time"] or "")
         return out[-500:]
 
@@ -942,8 +990,9 @@ class Kubernetes:
         return out
 
     def fetch_logs(self, t, since, tail, previous):
-        cmd = ["kubectl", "logs", t["pod"], "-c", t["container"], "-n", self.ns,
-               "--timestamps", "--since=" + since, "--tail=%d" % tail]
+        cmd = ["kubectl", "logs", t["pod"], "-c", t["container"], "-n", self.ns, "--timestamps", "--tail=%d" % tail]
+        if since:
+            cmd.append("--since=" + since)
         if previous:
             cmd.append("--previous")
         return run_logs(cmd)
@@ -1125,8 +1174,8 @@ class Docker:
     def fetch_logs(self, t, since, tail, previous):
         if previous:
             return None, "docker keeps one log per container; there is no separate previous-run log"
-        return run_logs(["docker", "logs", "--timestamps", "--since", since, "--tail", str(tail), t["container"]],
-                        merge_stderr=True)
+        return run_logs(["docker", "logs", "--timestamps"] + (["--since", since] if since else []) +
+                        ["--tail", str(tail), t["container"]], merge_stderr=True)
 
     def scope(self):
         return {"compose_project": self.project}
@@ -1303,8 +1352,10 @@ def build_findings(inst):
             add(1, "warning_events", "Warning events: %s, and %s not ready now. See events.log." % (top, ", ".join(live)), live)
         else:
             add(2, "warning_events", "Earlier warning events: %s. Every pod is running and ready now, so these look like startup and rollout noise. See events.log." % top)
+    # Logs from before the window (a quiet container's last lines) are context, not current problems.
+    recent = [lf for lf in inst["logs"] if not lf.get("outside_window")]
     totals, where = collections.Counter(), {}
-    for lf in inst["logs"]:
+    for lf in recent:
         for label, n in lf["analysis"]["patterns"].items():
             totals[label] += n
             if n > where.get(label, (0, "", None))[0]:
@@ -1313,15 +1364,15 @@ def build_findings(inst):
         first = where[label][2]
         add(1, "log_pattern", "Logs mention \"%s\" %d time(s), mostly in %s." % (label, n, where[label][1]), [where[label][1]],
             [{"file": where[label][1], "line": first[0], "ts": first[1]}] if first else [])
-    noisy = sorted(((lf["analysis"]["error_lines"], lf["name"], lf["analysis"]["top_errors"]) for lf in inst["logs"] if lf["analysis"]["error_lines"]),
+    noisy = sorted(((lf["analysis"]["error_lines"], lf["name"], lf["analysis"]["top_errors"]) for lf in recent if lf["analysis"]["error_lines"]),
                    key=lambda x: (-x[0], x[1]))[:3]
     if noisy:
         add(2, "log_errors", "Most error-level lines: " + ", ".join("%s (%d)" % (name, n) for n, name, _ in noisy) + ".", [name for _, name, _ in noisy],
             [{"file": name, "line": top[0][2], "ts": top[0][3]} for _, name, top in noisy if top])
-    total_lines = sum(lf["analysis"]["lines"] for lf in inst["logs"])
-    debug_lines = sum(lf["analysis"]["levels"].get("debug", 0) for lf in inst["logs"])
+    total_lines = sum(lf["analysis"]["lines"] for lf in recent)
+    debug_lines = sum(lf["analysis"]["levels"].get("debug", 0) for lf in recent)
     if total_lines >= 1000 and debug_lines >= 0.4 * total_lines and inst["options"].get("min_level") == "debug":
-        top = max(inst["logs"], key=lambda lf: lf["analysis"]["levels"].get("debug", 0))
+        top = max(recent, key=lambda lf: lf["analysis"]["levels"].get("debug", 0))
         add(2, "debug_volume", "Debug lines are %d%% of all log lines (%d of %d), mostly in %s. A service is running with debug logging. "
             "Re-run with --min-level info to leave them out; debug SQL can also contain query text." % (round(100.0 * debug_lines / total_lines), debug_lines, total_lines, top["name"]), [top["name"]])
     for lf in inst["logs"]:
@@ -1436,7 +1487,8 @@ def render_specs(inst):
     rows = []
     for lf in inst["logs"]:
         lv = lf["analysis"]["levels"]
-        note = lf.get("error") or ("" if not lf.get("empty") and not lf.get("dropped_below_level") else
+        note = lf.get("error") or ("nothing in the window; these are its last %d lines, from before it" % FALLBACK_TAIL
+                                   if lf.get("outside_window") else None) or ("" if not lf.get("empty") and not lf.get("dropped_below_level") else
                                    "file not written: " + ("every line is below --min-level" if lf.get("dropped_below_level") else "no output in this window")
                                    if lf.get("empty") else "%d lines below --min-level left out" % lf["dropped_below_level"])
         rows.append([lf["name"], lf["analysis"]["lines"], lf["analysis"]["error_lines"], lv.get("warn", 0), lv.get("debug", 0),
@@ -1540,7 +1592,10 @@ def detect_platform(args):
     if d:
         opts.append(("Docker / Docker Compose (local docker daemon)", "docker"))
     if not opts:
-        sys.exit("No Retool deployment found with kubectl or docker. Pass --platform and -n / --compose-project.")
+        sys.exit("No Retool deployment found automatically. Tell the script where to look:\n"
+                 "  Kubernetes:  python3 collect_logs.py --platform kubernetes -n <namespace>\n"
+                 "  Docker:      python3 collect_logs.py --platform docker --compose-project <project>\n"
+                 "(Auto-detection needs permission to list deployments, or a running docker daemon.)")
     if len(opts) > 1 and not INTERACTIVE:
         sys.exit("Both Kubernetes and Docker look usable; pass --platform.")
     return ask_choice("Both Kubernetes and Docker look like they have Retool. Which should I collect from?", opts)
@@ -1556,7 +1611,7 @@ def build_platform(args):
         if not ns:
             found = Kubernetes.find_namespaces()
             if not found:
-                sys.exit("No Retool deployments found in any namespace. Pass -n NAMESPACE.")
+                sys.exit("No Retool deployment found in the namespaces kubectl can see. Pass -n NAMESPACE.")
             ns = ask_choice("Which namespace is Retool in?", [(n, n) for n in found])
         return Kubernetes(ns, args.release, args.selector)
     if not shutil.which("docker"):
@@ -1627,21 +1682,29 @@ def main():
     if failed:
         sys.exit("\nFix the items marked [!!] and re-run.")
 
-    say("\nThis WILL collect: application logs from every container%s (last %s), Kubernetes/Docker events,\n"
-        "versions, sizing, container health, live CPU/memory, and a few database counts%s.\n"
-        "Live CPU/memory comes from metrics-server, else the kubelet's stats, else read-only counters read inside\n"
-        "each container with kubectl exec (Kubernetes only).\n"
-        "Logs can contain user data, hostnames and query text. Common secrets (tokens, passwords, JWTs,\n"
-        "cookies, URL credentials) are replaced with <redacted>, but that is best effort.\n"
-        "It will NOT collect: env var values outside a short safe list, your license key, or app contents.\n"
-        "Nothing is sent anywhere; it only writes files, which you should read before sending."
-        % (" and pod" if platform.name == "kubernetes" else "", a.since, "" if a.skip_db else " (read-only)"))
+    if platform.name == "kubernetes":
+        where = "namespace %s on kubectl context %s" % (platform.ns, Kubernetes.context() or "?")
+    else:
+        where = "Compose project %s" % platform.project if platform.project else "Retool containers on this Docker host"
+    say("\nReady to collect from %s:" % where)
+    say("  - logs from every container: last %s, up to %d lines each%s"
+        % (a.since, a.tail, "" if a.min_level == "debug" else ", %s and above" % a.min_level))
+    say("  - events, versions, sizing, container health, live CPU and memory")
+    if not a.skip_db:
+        say("  - counts from Retool's database (apps, users, workflows), read-only")
+    say("It does NOT collect your license key, app contents, or environment variable values outside a short safe list.")
+    say("Passwords, tokens and keys in logs are replaced with <redacted> (best effort, so review before sending).")
+    say("Nothing is sent anywhere: it only writes files here.")
     if not confirm("Proceed?", a.yes):
         sys.exit("Aborted.")
 
     started = now_utc()
     out_dir = a.output or "retool-diagnostics-" + started.strftime("%Y%m%d-%H%M%S")
-    os.makedirs(os.path.join(out_dir, "logs"), exist_ok=True)
+    if os.path.isdir(out_dir) and os.listdir(out_dir):
+        # The zip takes everything in this folder, so it must start empty or it could pick up unrelated files.
+        sys.exit("Output folder %s already has files in it. Pick a new or empty folder with -o." % out_dir)
+    os.makedirs(os.path.join(out_dir, "logs"), mode=0o700, exist_ok=True)
+    os.chmod(out_dir, 0o700)            # logs can hold user data: readable by this user only
 
     say("\nCollecting from %s ..." % platform.name)
     data, targets = platform.collect(a.skip_db, a.postgres_target)
@@ -1662,30 +1725,60 @@ def main():
             warnings.append("Retool version unknown: the backend image '%s' has no version tag and the version could not be read "
                             "from inside the container." % bw["image"])
 
+    # Logs are fetched in parallel (kubectl / docker do the waiting), then scrubbed and written in a fixed order.
+    jobs = [(t, previous) for t in targets
+            for previous in ([False, True] if t["restarts"] and platform.name == "kubernetes" else [False])]
+    done = [0]
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def fetch(job):
+        t, previous = job
+        if stop.is_set():
+            return None, "stopped", False
+        text, err = platform.fetch_logs(t, a.since, a.tail, previous)
+        fallback = False
+        if not err and not previous and text is not None and not text.strip():
+            # Nothing in the window (a quiet, long-running container). Its last lines, usually startup, still help.
+            older, older_err = platform.fetch_logs(t, None, min(FALLBACK_TAIL, a.tail), False)
+            if not older_err and older and older.strip():
+                text, fallback = older, True
+        with lock:
+            done[0] += 1
+            say("  logs %d/%d  %s%s" % (done[0], len(jobs), t["label"], " (previous run)" if previous else ""))
+        return text, err, fallback
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=LOG_WORKERS)
+    try:
+        fetched = list(pool.map(fetch, jobs))
+    except KeyboardInterrupt:
+        stop.set()                      # queued containers return at once; running kubectl/docker got the Ctrl-C too
+        pool.shutdown(wait=False)
+        raise
+    pool.shutdown()
+
     logs = []
-    for i, t in enumerate(targets, 1):
-        for previous in ([False, True] if t["restarts"] and platform.name == "kubernetes" else [False]):
-            fname = "%s%s.log" % (safe_name(t["id"]), ".previous" if previous else "")
-            say("  logs %d/%d  %s%s" % (i, len(targets), t["label"], " (previous run)" if previous else ""))
-            text, err = platform.fetch_logs(t, a.since, a.tail, previous)
-            entry = {"name": "logs/" + fname, "file": None, "pod": t["pod"], "container": t["container"], "previous": previous,
-                     "redactions": 0, "already_redacted": 0, "truncated": False, "empty": False, "dropped_below_level": 0, "error": None,
-                     "analysis": {"lines": 0, "error_lines": 0, "levels": {}, "first_ts": None, "last_ts": None, "patterns": {}, "top_errors": []}}
-            if err:
-                entry["error"] = ("no previous-run log: " if previous else "could not read logs: ") + err
-            elif text is not None:
-                text, entry["redactions"], entry["already_redacted"] = scrub_text(text, a.redact_pii)
-                if hasattr(platform, "names"):
-                    text = platform.names.scrub(text)
-                entry["analysis"], kept, entry["dropped_below_level"] = analyze_log(text, MIN_LEVEL_CHOICES[a.min_level])
-                entry["truncated"] = entry["analysis"]["lines"] >= a.tail
-                if not kept:
-                    entry["empty"] = True                 # no zero-byte files: the index says there was nothing to write
-                else:
-                    entry["file"] = entry["name"]
-                    with open(os.path.join(out_dir, "logs", fname), "w") as f:
-                        f.write(kept)
-            logs.append(entry)
+    for (t, previous), (text, err, fallback) in zip(jobs, fetched):
+        fname = "%s%s.log" % (safe_name(t["id"]), ".previous" if previous else "")
+        entry = {"name": "logs/" + fname, "file": None, "pod": t["pod"], "container": t["container"], "previous": previous,
+                 "redactions": 0, "already_redacted": 0, "truncated": False, "empty": False, "dropped_below_level": 0, "error": None,
+                 "outside_window": fallback,
+                 "analysis": {"lines": 0, "error_lines": 0, "levels": {}, "first_ts": None, "last_ts": None, "patterns": {}, "top_errors": []}}
+        if err:
+            entry["error"] = ("no previous-run log: " if previous else "could not read logs: ") + err
+        elif text is not None:
+            text, entry["redactions"], entry["already_redacted"] = scrub_text(text, a.redact_pii)
+            if hasattr(platform, "names"):
+                text = platform.names.scrub(text)
+            entry["analysis"], kept, entry["dropped_below_level"] = analyze_log(text, MIN_LEVEL_CHOICES[a.min_level])
+            entry["truncated"] = entry["analysis"]["lines"] >= a.tail and not fallback
+            if not kept:
+                entry["empty"] = True                 # no zero-byte files: the index says there was nothing to write
+            else:
+                entry["file"] = entry["name"]
+                with open(os.path.join(out_dir, "logs", fname), "w") as f:
+                    f.write(kept)
+        logs.append(entry)
 
     inst = {
         "schema_version": SCHEMA_VERSION, "script_version": SCRIPT_VERSION, "collected_at": iso(started),
@@ -1714,6 +1807,7 @@ def main():
                 for name in sorted(files):
                     full = os.path.join(root, name)
                     z.write(full, os.path.join(os.path.basename(out_dir.rstrip("/")), os.path.relpath(full, out_dir)))
+        os.chmod(zip_path, 0o600)
 
     say("\nDone. Wrote %s/%s" % (out_dir, " and " + zip_path if zip_path else ""))
     say("  platform: %s | retool version: %s | containers: %d | log files: %d | redactions: %d"
@@ -1723,10 +1817,21 @@ def main():
         say("  %s %s" % ({0: "[!!]", 1: "[! ]", 2: "[i ]"}[fd["severity"]], fd["text"]))
     for w in warnings:
         say("  warning: " + w)
-    say("\nNext: read RetoolSpecs.log, look through logs/ for anything you do not want to share, then send %s to Retool."
-        % (zip_path or out_dir))
+    say("\nNext:")
+    say("  1. Read %s" % os.path.abspath(os.path.join(out_dir, "RetoolSpecs.log")))
+    say("  2. Look through %s for anything you do not want to share" % os.path.abspath(os.path.join(out_dir, "logs")))
+    if zip_path:
+        mb = os.path.getsize(zip_path) / (1024.0 * 1024)
+        say("  3. Attach %s (%.1f MB) to your Retool support ticket" % (os.path.abspath(zip_path), mb))
+        if mb > ZIP_WARN_MB:
+            say("     That is large for an attachment. To shrink it, re-run with --min-level info, a shorter --since, or a smaller --tail.")
+    else:
+        say("  3. Zip %s and attach it to your Retool support ticket" % os.path.abspath(out_dir))
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nStopped. Nothing was sent anywhere. You can delete any partial retool-diagnostics-* folder.")
